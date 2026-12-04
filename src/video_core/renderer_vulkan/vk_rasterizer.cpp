@@ -1054,6 +1054,16 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
             return *area;
         }
     }
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        if (buffer_cache.HasLazyReadback(addr, size)) {
+            return VideoCore::RasterizerDownloadArea{
+                .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),
+                .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),
+                .preemtive = false,
+            };
+        }
+    }
     VideoCore::RasterizerDownloadArea new_area{
         .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),
         .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),
@@ -1106,17 +1116,13 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     DEBUG_ASSERT(addr != 0 || size != 0);
     {
-        std::scoped_lock lock{buffer_cache.mutex};
-        if (buffer_cache.OnCPUWrite(addr, size)) {
-            return true;
-        }
-    }
-    {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.WriteMemory(addr, size);
     }
     pipeline_cache.InvalidateRegion(addr, size);
-    return false;
+    // Avoid waiting on other caches between marking the buffer dirty and the CPU store.
+    std::scoped_lock lock{buffer_cache.mutex};
+    return buffer_cache.OnCPUWrite(addr, size);
 }
 
 void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {

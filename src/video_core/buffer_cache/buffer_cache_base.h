@@ -247,6 +247,8 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr device_addr, u64 size);
 
+    [[nodiscard]] bool HasLazyReadback(DAddr device_addr, u64 size);
+
     bool InlineMemory(DAddr dest_address, size_t copy_size, std::span<const u8> inlined_buffer);
 
     void BindGraphicsUniformBuffer(size_t stage, u32 index, GPUVAddr gpu_addr, u32 size);
@@ -559,10 +561,17 @@ private:
     Common::RangeSet<DAddr> gpu_modified_ranges;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 
+    void LazyRelease(DAddr device_addr, u64 size);
+    void LazyUpdateProtect(std::vector<u64>& pages, s32 delta);
+    Common::unordered_set<u64> lazy_pages;
+
     // Async Buffers
-    Common::OverlapRangeSet<DAddr> async_downloads;
+    struct PendingDownload {
+        boost::container::small_vector<BufferCopy, 4> copies;
+        Common::RangeSet<DAddr> valid;
+    };
     std::deque<std::optional<Async_Buffer>> async_buffers;
-    std::deque<boost::container::small_vector<BufferCopy, 4>> pending_downloads;
+    std::deque<PendingDownload> pending_downloads;
     std::optional<Async_Buffer> current_buffer;
 
     std::deque<Async_Buffer> async_buffers_death_ring;
