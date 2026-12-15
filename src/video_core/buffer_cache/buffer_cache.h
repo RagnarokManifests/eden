@@ -135,6 +135,16 @@ void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size) {
 }
 
 template <class P>
+void BufferCache<P>::UnmapMemory(DAddr device_addr, u64 size) {
+    WriteMemory(device_addr, size);
+    const DAddr start = Common::AlignUp(device_addr, DEVICE_PAGESIZE);
+    const DAddr end = Common::AlignDown(device_addr + size, DEVICE_PAGESIZE);
+    if (start < end) {
+        lazy_hot_pages.Subtract(start, end - start);
+    }
+}
+
+template <class P>
 void BufferCache<P>::CachedWriteMemory(DAddr device_addr, u64 size) {
     const bool is_dirty = IsRegionRegistered(device_addr, size);
     if (!is_dirty) {
@@ -163,6 +173,13 @@ bool BufferCache<P>::OnCPUWrite(DAddr device_addr, u64 size) {
         if (IsRegionGpuModified(device_addr, size)) {
             return true;
         }
+    } else {
+        // A lazy fault can request a download before the CPU write journal is drained.
+        // Learn at page granularity, but cancel only the bytes being written below.
+        gpu_modified_ranges.ForEachInRange(device_addr, size, [&](DAddr start, DAddr end) {
+            const DAddr first = Common::AlignDown(start, DEVICE_PAGESIZE);
+            lazy_hot_pages.Add(first, Common::AlignUp(end, DEVICE_PAGESIZE) - first);
+        });
     }
     WriteMemory(device_addr, size);
     return false;
@@ -606,6 +623,21 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
     }
 
     if constexpr (!IS_OPENGL) {
+        Common::RangeSet<DAddr> eager;
+        if (!lazy_hot_pages.Empty()) {
+            for (const auto& range_set : committed_gpu_modified_ranges) {
+                range_set.ForEach([&](DAddr start, DAddr end) {
+                    lazy_hot_pages.ForEachInRange(start, end - start, [&](DAddr s, DAddr e) {
+                        eager.Add(s, e - s);
+                    });
+                });
+            }
+            eager.ForEach([&](DAddr start, DAddr end) {
+                for (Common::RangeSet<DAddr>& range_set : committed_gpu_modified_ranges) {
+                    range_set.Subtract(start, end - start);
+                }
+            });
+        }
         std::vector<u64> pages;
         for (const Common::RangeSet<DAddr>& range_set : committed_gpu_modified_ranges) {
             range_set.ForEach([&](DAddr start, DAddr end) {
@@ -624,8 +656,11 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
         }
         LazyUpdateProtect(pages, 1);
         committed_gpu_modified_ranges.clear();
-        async_buffers.emplace_back(std::optional<Async_Buffer>{});
-        return;
+        if (eager.Empty()) {
+            async_buffers.emplace_back(std::optional<Async_Buffer>{});
+            return;
+        }
+        committed_gpu_modified_ranges.emplace_back(std::move(eager));
     } else {
         auto it = committed_gpu_modified_ranges.begin();
         while (it != committed_gpu_modified_ranges.end()) {
@@ -2092,13 +2127,14 @@ bool BufferCache<P>::HasLazyReadback(DAddr device_addr, u64 size) {
     }
     const u64 first = device_addr >> Core::DEVICE_PAGEBITS;
     const u64 last = (device_addr + size - 1) >> Core::DEVICE_PAGEBITS;
+    bool found = false;
     for (u64 page = first; page <= last; ++page) {
-        if (!lazy_pages.contains(page)) {
-            continue;
+        if (lazy_pages.contains(page)) {
+            lazy_hot_pages.Add(page << Core::DEVICE_PAGEBITS, Core::DEVICE_PAGESIZE);
+            found = true;
         }
-        return true;
     }
-    return false;
+    return found;
 }
 
 template <class P>
@@ -2195,6 +2231,7 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
     // Mark the whole buffer as CPU written to stop tracking CPU writes
     if (!do_not_mark) {
         Buffer& buffer = slot_buffers[buffer_id];
+        lazy_hot_pages.Subtract(buffer.CpuAddr(), buffer.SizeBytes());
         memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddr(), buffer.SizeBytes());
     }
 

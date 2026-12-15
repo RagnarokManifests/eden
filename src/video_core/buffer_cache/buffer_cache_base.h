@@ -239,6 +239,8 @@ public:
 
     void WriteMemory(DAddr device_addr, u64 size);
 
+    void UnmapMemory(DAddr device_addr, u64 size);
+
     void CachedWriteMemory(DAddr device_addr, u64 size);
 
     bool OnCPUWrite(DAddr device_addr, u64 size);
@@ -564,6 +566,7 @@ private:
     void LazyRelease(DAddr device_addr, u64 size);
     void LazyUpdateProtect(std::vector<u64>& pages, s32 delta);
     Common::unordered_set<u64> lazy_pages;
+    Common::RangeSet<DAddr> lazy_hot_pages;
 
     // Async Buffers
     struct PendingDownload {
